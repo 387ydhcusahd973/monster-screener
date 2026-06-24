@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 import os
 import time
+import math
 import requests
 import pandas as pd
 from dotenv import load_dotenv
@@ -26,6 +27,49 @@ def get_company_overview(ticker):
         "function": "OVERVIEW",
         "symbol": ticker
     })
+
+
+def get_fundamentals(ticker):
+    """
+    Fetch fundamental data for a ticker from Alpha Vantage OVERVIEW.
+    Returns a dict with safely handled missing values.
+    """
+    data = get_company_overview(ticker)
+
+    # Basic Alpha Vantage response validation: detect rate-limit or error messages.
+    if not isinstance(data, dict):
+        print(f"Warning: unexpected Alpha Vantage response for {ticker}: {data!r}")
+        data = {}
+    for _k in ("Note", "Error Message", "Information"):
+        if _k in data:
+            print(f"Alpha Vantage warning for {ticker}: {data.get(_k)}")
+            return {
+                "Sector": "N/A",
+                "Industry": "N/A",
+                "MarketCap": 0,
+                "PERatio": 0,
+                "PEGRatio": 0,
+                "ProfitMargin": 0,
+                "RevenueTTM": 0,
+                "ReturnOnEquityTTM": 0,
+                "QuarterlyRevenueGrowthYOY": 0,
+                "QuarterlyEarningsGrowthYOY": 0,
+            }
+
+    return {
+        "Sector": data.get("Sector", "N/A"),
+        "Industry": data.get("Industry", "N/A"),
+        "MarketCap": safe_number(data.get("MarketCapitalization"), 0),
+        "PERatio": safe_number(data.get("PERatio"), 0),
+        "PEGRatio": safe_number(data.get("PEGRatio"), 0),
+        "ProfitMargin": safe_number(data.get("ProfitMargin"), 0),
+        "RevenueTTM": safe_number(data.get("RevenueTTM"), 0),
+        "ReturnOnEquityTTM": safe_number(data.get("ReturnOnEquityTTM"), 0),
+        "QuarterlyRevenueGrowthYOY": safe_number(data.get("QuarterlyRevenueGrowthYOY"), 0),
+        "QuarterlyEarningsGrowthYOY": safe_number(data.get("QuarterlyEarningsGrowthYOY"), 0),
+    }
+
+
 def alpha_request(params):
     url = "https://www.alphavantage.co/query"
     params["apikey"] = API_KEY
@@ -123,6 +167,114 @@ def safe_number(value, default=None):
         return default
 
 
+def calculate_growth_score(fundamentals):
+    revenue_growth = safe_number(fundamentals.get("QuarterlyRevenueGrowthYOY"), 0)
+    earnings_growth = safe_number(fundamentals.get("QuarterlyEarningsGrowthYOY"), 0)
+    revenue_ttm = safe_number(fundamentals.get("RevenueTTM"), 0)
+
+    score = 0
+
+    # Revenue growth: 45 points
+    if revenue_growth >= 0.40:
+        score += 45
+    elif revenue_growth >= 0.25:
+        score += 35
+    elif revenue_growth >= 0.10:
+        score += 25
+    elif revenue_growth > 0:
+        score += 12
+
+    # Earnings growth: 35 points
+    if earnings_growth >= 0.40:
+        score += 35
+    elif earnings_growth >= 0.20:
+        score += 25
+    elif earnings_growth >= 0.05:
+        score += 15
+    elif earnings_growth > 0:
+        score += 7
+
+    # Revenue scale: 20 points
+    if revenue_ttm >= 5_000_000_000:
+        score += 20
+    elif revenue_ttm >= 1_000_000_000:
+        score += 15
+    elif revenue_ttm >= 250_000_000:
+        score += 10
+    elif revenue_ttm > 0:
+        score += 5
+
+    return round(min(score, 100), 1)
+
+def calculate_valuation_score(fundamentals):
+    """
+    Simple 0-100 valuation score using `PERatio` and `PEGRatio`.
+
+    Rules:
+      - Lower PEG is better; negative or missing PEG scores poorly.
+      - Extremely high PE is penalized; negative PE scores poorly.
+      - Weights: PEG 60%, PE 40%. Missing metrics cause weight normalization.
+    """
+
+    pe = safe_number(fundamentals.get("PERatio"), None)
+    peg = safe_number(fundamentals.get("PEGRatio"), None)
+
+    def peg_score(x):
+        if x is None:
+            return None
+        x = float(x)
+        if x <= 0:
+            return 5.0
+        if x <= 0.75:
+            return 100.0
+        if x <= 1.0:
+            return 90.0
+        if x <= 1.5:
+            return 80.0
+        if x <= 2.0:
+            return 65.0
+        if x <= 3.0:
+            return 40.0
+        return 15.0
+
+    def pe_score(x):
+        if x is None:
+            return None
+        x = float(x)
+        if x <= 0:
+            return 5.0
+        if x <= 10:
+            return 100.0
+        if x <= 15:
+            return 90.0
+        if x <= 20:
+            return 80.0
+        if x <= 30:
+            return 60.0
+        if x <= 50:
+            return 30.0
+        return 5.0
+
+    s_peg = peg_score(peg)
+    s_pe = pe_score(pe)
+
+    w_peg = 0.6
+    w_pe = 0.4
+
+    parts = []
+    if s_peg is not None:
+        parts.append((s_peg, w_peg))
+    if s_pe is not None:
+        parts.append((s_pe, w_pe))
+
+    if not parts:
+        return 0.0
+
+    total_w = sum(w for _, w in parts)
+    score = sum(s * (w / total_w) for s, w in parts)
+    return round(max(0.0, min(score, 100.0)), 1)
+
+
 def calculate_technical_score(row):
     score = 0
     notes = []
@@ -193,23 +345,79 @@ def calculate_opportunity_score(row, technical_score):
     return round(min(base_score + technical_bonus, 100), 1)
 
 
-def calculate_quality_score(row):
-    # Placeholder until balance sheet, margins, FCF, dilution, and debt data are added.
-    return 60.0
+def calculate_quality_score(fundamentals):
+    """
+    Compute a 0-100 quality score from fundamentals.
+    
+    Uses:
+      - ReturnOnEquityTTM (weight 60%)
+      - ProfitMargin (weight 40%)
+    
+    High values are better. Negative values score poorly.
+    Missing metrics are handled by re-normalizing weights.
+    """
+    
+    roe = safe_number(fundamentals.get("ReturnOnEquityTTM"), None)
+    pm = safe_number(fundamentals.get("ProfitMargin"), None)
+
+    # Alpha Vantage returns ratios as decimals (e.g. ROE=1.095 => 109.5%, PM=0.13 => 13%)
+    # If values look like small decimals, convert to percentage scale for scoring.
+    if roe is not None and abs(roe) < 10:
+        roe = roe * 100.0
+    if pm is not None and abs(pm) < 10:
+        pm = pm * 100.0
+    
+    def score_metric(value, low=-25.0, high=40.0):
+        """Convert a percentage value to 0-100 score."""
+        if value is None:
+            return None
+        v = float(value)
+        if v <= low:
+            return 0.0
+        if v >= high:
+            return 100.0
+        return (v - low) / (high - low) * 100.0
+    
+    s_roe = score_metric(roe, low=-25.0, high=40.0)
+    s_pm = score_metric(pm, low=-10.0, high=30.0)
+    
+    w_roe = 0.6
+    w_pm = 0.4
+    
+    parts = []
+    if s_roe is not None:
+        parts.append((s_roe, w_roe))
+    if s_pm is not None:
+        parts.append((s_pm, w_pm))
+    
+    if not parts:
+        return 0.0
+    
+    total_w = sum(w for _, w in parts)
+    score = sum(s * (w / total_w) for s, w in parts)
+    return round(max(0.0, min(score, 100.0)), 1)
 
 
-def calculate_timing_score(row, technical_score):
-    # For now, timing is mostly technical confirmation.
-    return round(technical_score, 1)
-
-
-def calculate_monster_score(opportunity_score, quality_score, timing_score):
-    return round(
-        opportunity_score * 0.40
-        + quality_score * 0.35
-        + timing_score * 0.25,
-        1
-    )
+def calculate_monster_score(growth_score, quality_score, valuation_score, technical_score):
+    """
+    Master scoring function with centralized institutional ranking logic.
+    
+    Weights:
+      - Growth:     35%
+      - Quality:    25%
+      - Valuation:  20%
+      - Technical:  20%
+    
+    Treats None/missing values as 0.
+    Returns a 0-100 score rounded to 1 decimal.
+    """
+    g = growth_score if growth_score is not None else 0.0
+    q = quality_score if quality_score is not None else 0.0
+    v = valuation_score if valuation_score is not None else 0.0
+    t = technical_score if technical_score is not None else 0.0
+    
+    score = (g * 0.35) + (q * 0.25) + (v * 0.20) + (t * 0.20)
+    return round(max(0.0, min(score, 100.0)), 1)
 
 
 def determine_gem_status(monster_score, technical_setup):
@@ -221,22 +429,25 @@ def determine_gem_status(monster_score, technical_setup):
 def score_row(row):
     technical_score, technical_setup, technical_notes = calculate_technical_score(row)
 
-    opportunity_score = calculate_opportunity_score(row, technical_score)
-    quality_score = calculate_quality_score(row)
-    timing_score = calculate_timing_score(row, technical_score)
+    fundamentals = row.get("Fundamentals", {})
+
+    growth_score = calculate_growth_score(fundamentals)
+    valuation_score = calculate_valuation_score(fundamentals)
+    quality_score = calculate_quality_score(fundamentals)
 
     monster_score = calculate_monster_score(
-        opportunity_score,
+        growth_score,
         quality_score,
-        timing_score
+        valuation_score,
+        technical_score
     )
 
+    row["Growth Score"] = growth_score
+    row["Valuation Score"] = valuation_score
+    row["Quality Score"] = quality_score
     row["Technical Score"] = technical_score
     row["Technical Setup"] = technical_setup
     row["Technical Notes"] = technical_notes
-    row["Opportunity Score"] = opportunity_score
-    row["Quality Score"] = quality_score
-    row["Timing Score"] = timing_score
     row["Monster Score"] = monster_score
     row["Gem Status"] = determine_gem_status(monster_score, technical_setup)
 
@@ -253,6 +464,9 @@ def run_live_scan():
 
     for ticker in TICKERS:
         print(f"Scanning {ticker}...")
+
+        fundamentals = get_fundamentals(ticker)
+        time.sleep(12)
 
         rsi = get_rsi(ticker)
         time.sleep(12)
@@ -273,11 +487,13 @@ def run_live_scan():
             "Rank": 0,
             "Ticker": ticker,
             "Company": ticker,
-            "Theme": "Live Technical Test",
-            "Sector": "TBD",
-            "Market Cap ($B)": 0,
-            "Revenue Growth %": 0,
-            "% Off 52W High": 0,
+            "Sector": fundamentals.get("Sector", "Unknown"),
+            "Industry": fundamentals.get("Industry", "Unknown"),
+            "Market Cap ($B)": round(fundamentals.get("MarketCap", 0) / 1_000_000_000, 2),
+            "P/E": fundamentals.get("PERatio", 0),
+            "PEG": fundamentals.get("PEGRatio", 0),
+            "Profit Margin": fundamentals.get("ProfitMargin", 0),
+            "Fundamentals": fundamentals,
             "RSI": round(rsi, 1) if rsi else None,
             "MACD Value": round(macd_value, 4) if macd_value else None,
             "MACD Signal": round(macd_signal, 4) if macd_signal else None,
@@ -314,7 +530,6 @@ def run_live_scan():
     history.to_csv(SCAN_HISTORY, index=False)
 
     return df
-print(get_company_overview("QRVO"))
 
 if __name__ == "__main__":
     df = run_live_scan()
